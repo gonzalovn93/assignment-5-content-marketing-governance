@@ -5,6 +5,7 @@
 
 A reworking of Assignment 4 into a 9-step content-marketing system that draws an explicit line between automated agent work, deterministic infrastructure, and human-gated governance.
 
+**Repo:** `gonzalovn93/content-marketing-agent`
 → Submission document: [`deliverables/assignment-5.md`](deliverables/assignment-5.md)
 
 ---

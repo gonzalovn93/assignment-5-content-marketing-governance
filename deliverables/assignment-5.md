@@ -3,7 +3,7 @@
 **Course:** MBA 290 — Agentic AI Systems
 **Author:** Gonzalo Vasquez (gonzalovn93)
 **Predecessor work:** Assignment 4 by Matías Garib — `MatiasGarib/Multi-Agent-Content-Marketing-System`
-**This repo:** `gonzalovn93/assignment-5-content-marketing-governance`
+**This repo:** `gonzalovn93/content-marketing-agent`
 
 ---
 
@@ -117,7 +117,7 @@ Four modules are net-new for Assignment 5. Each one corresponds to a specific st
 
 **What gets published:** the staged Markdown file at `data/staged/<runId>/<slug>.md` (written by the orchestrator at the end of the automated run) is pushed to `published/<slug>.md` via the GitHub REST API. The commit message includes `[run:<first-8-chars>]` so every published file traces back to its origin run.
 
-**Where:** the `published/` folder of this very repo (`gonzalovn93/assignment-5-content-marketing-governance`). For a real product we'd target a separate marketing-content repo, but for the assignment a single repo is fine and simpler to grade.
+**Where:** the `published/` folder of this very repo (`gonzalovn93/content-marketing-agent`). For a real product we'd target a separate marketing-content repo, but for the assignment a single repo is fine and simpler to grade.
 
 **Critical design property:** `publishToGitHub()` is the *only* function in the system that writes to `published/`. The agents have no `gh` access. The orchestrator does not push. This makes publish-path enforcement structural rather than convention-based — you can audit the codebase by grepping for the function name and finding exactly one caller (the VP-approval handler).
 

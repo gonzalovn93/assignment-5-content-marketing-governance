@@ -7,123 +7,215 @@
 
 ---
 
-## 1. System Overview
+## 1. Enterprise Context
 
-This submission extends the Assignment 4 system (8 LLM agents that generate, review, and channel-adapt GitHub-flavored content) with a governance layer that makes publication conditional on two distinct human approvals. The architecture preserves every agent and handoff contract from Assignment 4 unchanged. What changes is the orchestrator: the auto-publish path is removed, and a spreadsheet-driven approval pipeline takes its place. The full flow is nine steps, four of which are agent calls, three of which are deterministic automation, and two of which are human gates.
+The system is a daily content-marketing pipeline embedded inside Microsoft Corporation, with `github.blog` and the linked GitHub social channels (Twitter, LinkedIn, the developer newsletter) as the publication surface. The enterprise setting matters because GitHub is a Microsoft subsidiary: every customer-facing post is brand-affecting at the parent-company level, and a small set of disclosure rules and controls apply.
 
-**Step 1 — Generate content (agent).** `ContentGeneratorAgent` (`src/agents/content-generator.ts`) writes a full draft for each brand-approved topic, retrying once if the result falls under the 400-word floor. It is invoked by the orchestrator's generation tier.
+**Volume assumptions.** Three topics per business day, four channels per topic, ~260 business days per year. That works out to ~3,000 channel-level publications a year — modest absolute volume, but cumulative brand exposure that justifies a real review process.
 
-**Step 2 — Review content (agent).** `CriticReviewerAgent` (`src/agents/critic-reviewer.ts`) scores each draft across four dimensions (accuracy, argument, SEO, tone). The orchestrator re-enforces `passed = min(scores) >= 6` and runs a max-two-cycle revision loop with `ContentGeneratorAgent` when scores fail.
+**Stakeholders.**
 
-**Step 3 — Brand check (agent).** `BrandCheckerAgent` (`src/agents/brand-checker.ts`) runs *before* generation in the inherited pipeline (it is part of the research tier — KeywordResearcher → TopicPrioritizer → BrandChecker — to avoid wasting tokens on topics that will fail the brand rubric). The brand score is the durable evidence that flows into the spreadsheet at Step 4. We discuss the rationale for this ordering in §3.
+| Role | Job in this system |
+|---|---|
+| Content Marketing Manager | Owns the editorial calendar; triggers the pipeline (cron or manual). |
+| Editorial Reviewer | The Step 6 human gate — owns content quality, brand voice, SEO fit. |
+| VP Developer Relations | The Step 8 human gate — owns publication authority and brand posture. |
+| Brand Steward | Sets the brand rubric the BrandChecker agent scores against. Not in-flow per item. |
+| Internal Audit | Reads `data/content-tracker.audit.csv` periodically to verify the decision chain is intact. Out-of-flow. |
 
-**Step 4 — Log to spreadsheet (automated).** Once `EditorAgent` and `ChannelAdapterAgent` complete, the orchestrator stages each piece of content to `data/staged/<runId>/<slug>.md` and writes a row to `data/content-tracker.csv` via `src/governance/spreadsheet.ts`. Columns: `run_id`, `topic`, `content_type`, `brand_score`, `status`, `reviewer_decision`, `vp_decision`, `published`, `published_url`, `created_at`, `updated_at`. Every change to the row is also appended to `data/content-tracker.audit.csv` so the decision history is reconstructible.
+**Approval hierarchy (all items).**
 
-**Step 5 — Alert reviewer (automated).** `src/governance/alerts.ts` sends an email to the editorial reviewer (default `gonzalovn93@gmail.com`) summarizing the topic, brand score, and a link to the approval endpoint. In the demo this is a console + log-file stub; the same function calls `nodemailer.sendMail` when `SMTP_HOST` is set.
+```
+ContentGenerator → CriticReviewer → BrandChecker      (agents, advisory)
+        ↓
+Editorial Reviewer (Step 6)                           (human, accountable)
+        ↓
+VP Developer Relations (Step 8)                       (human, accountable)
+        ↓
+publishToGitHub (Step 9)                              (deterministic, single caller)
+```
 
-**Step 6 — Reviewer approval (human-gated).** The reviewer hits `POST /api/review/approve`, which is a thin wrapper around `reviewerApprove()` in `src/governance/approval-api.ts`. The handler updates the spreadsheet row to `reviewer_decision = approved` and `status = vp_pending`, then triggers Step 7. A reject moves the row to `status = rejected` and the chain stops.
+There is no Legal/CELA, CorpComms, or Scheduler tier in this design. The assignment specifies a two-human governance model (reviewer + VP), and adding more tiers for an MBA exercise would obscure the agent-vs-human boundary the rubric is graded on. A production deployment at scale would re-introduce those tiers; the spreadsheet schema and the approval-API pattern both extend cleanly to additional `*_decision` columns.
 
-**Step 7 — Alert VP (automated).** Triggered immediately by reviewer approval. Same dispatcher as Step 5, different recipient and subject line. The VP gets the same content snapshot the reviewer saw plus the reviewer's identity in the audit trail.
+**Compliance considerations** (in scope):
 
-**Step 8 — VP approval (human-gated).** `POST /api/review/vp-approve` calls `vpApprove()` in the governance module. The VP secret token is *separate* from the reviewer secret to enforce separation of duties — a single compromised credential cannot publish content.
-
-**Step 9 — Publish (automated).** On VP approval, `publishToGitHub()` in `src/publish/github-publish.ts` reads the staged file and pushes it to `published/<slug>.md` via the GitHub REST API helper inherited from Assignment 4. The publish step is the *only* code path in the system that ever writes to `published/`. If `GITHUB_TOKEN` is unset, the publish helper falls back to a local-filesystem write so the demo runs offline. The spreadsheet row is updated to `status = published`, `published = yes`, and `published_url` is filled in.
-
-The pipeline is restart-safe: the orchestrator does not hold any in-memory waiting state. The spreadsheet is the source of truth for what is awaiting which signature, and the approval handlers are pure functions of the row's current state.
-
----
-
-## 2. What's Automated vs. Human-Gated
-
-The following table classifies each of the nine steps and explains the rationale. This is the core of the assignment — being explicit about *why* a step is one type rather than another.
-
-| # | Step | Type | Rationale |
-|---|---|---|---|
-| 1 | Generate content | **Agent-based** | Drafting is open-ended natural-language generation. There is no deterministic algorithm that produces a 1,200-word tutorial from a topic title; the entire value of the agent is its judgment about phrasing, structure, and depth. Treating this as deterministic would mean templating, which loses the SEO and voice quality the channel needs. |
-| 2 | Review content | **Agent-based** | Multi-dimensional quality scoring requires reading and judging prose against a rubric — the same problem class as drafting. The orchestrator wraps the agent's output with a deterministic re-check (`passed = min(scores) >= 6`) so the *gating decision* is rule-based, but the *scoring* itself is judgment work. |
-| 3 | Brand check | **Agent-based** | Brand-fit assessment is closer to drafting than to a deterministic check — it requires reading the topic in the context of GitHub's five brand principles and forming a judgment. We *could* implement a deterministic blocklist for trademarked terms, but that's a different control. The brand agent provides a sliding 1-10 score that informs the human reviewer; the deterministic threshold (≥6) is what gates the next stage. |
-| 4 | Log to spreadsheet | **Automated** | This is pure data movement: take the upstream agent outputs, fold them into a row, append to the sheet. No judgment. We make it deterministic (and append-only) precisely because the spreadsheet is the audit record — it must be reproducible and tamper-evident. An agent here would introduce non-determinism into the audit trail, which defeats the purpose. |
-| 5 | Alert reviewer | **Automated** | Sending an email when a row enters `reviewer_pending` is a fixed transition: same inputs, same output. Putting an agent in the alerting path would let an LLM decide *when* to escalate, which is a control we explicitly do not want to delegate — the SLA contract is "every item alerts, deterministically." |
-| 6 | Reviewer approves | **Human-gated** | This is the editorial accountability point. Brand voice and content quality on a customer-facing channel is the editor's job — they own the consequences. An agent could imitate editorial judgment, but the company would lose the named-person accountability that matters when something goes wrong. The agent's review (Step 2) is *advice*; the editor's signature is the *decision*. |
-| 7 | Alert VP | **Automated** | Same logic as Step 5: a fixed state transition (`reviewer_pending` → `vp_pending` triggers the alert). Determinism here means the VP cannot "miss" an item by an LLM deciding it isn't important enough to escalate. |
-| 8 | VP approves | **Human-gated** | This is the *publication-authority* point. Whatever goes out under the brand reflects on company posture, and a VP — not a reviewer, not an agent — owns that. This is also the point where separation of duties matters: the VP role is distinct from the reviewer role, with distinct credentials, so a single account compromise cannot publish. The presence of two human signatures creates the four-eyes principle. |
-| 9 | Publish | **Automated** | The publish step itself is mechanical: take the staged Markdown, push it to GitHub via the REST API. Determinism is critical here because we want exactly-once publication: the same approved row should never publish twice, and an agent in this slot could make non-deterministic choices about file paths or commit messages. The interesting governance property is that the publish handler is the *only* code path that writes to `published/` — agents and the reviewer can't get there. The VP-approved row is the necessary and sufficient condition. |
-
-A useful frame: agents are good at *judgment under ambiguity*, automation is good at *repeatability and audit*, humans are good at *accountability for consequences*. Each of the nine steps is in the column where its native strength lives.
+- **SOX §802-style evidence retention.** `content-tracker.audit.csv` is append-only and replayable — every status transition writes a row with timestamp, actor, before/after value.
+- **Reg FD-adjacent topics.** Topics that touch earnings, guidance, or named executives should never auto-publish. The current implementation handles this by gating *all* content behind the VP, who is expected to spike anything market-affecting. A production system would add a deterministic blocklist for terms like "guidance," "10-K," "MSFT" before the spreadsheet write — flagged in §8 as a known gap.
+- **Separation of duties.** Reviewer and VP secrets are distinct (`REVIEWER_SECRET`, `VP_SECRET`) and the audit log records actor identity per transition. A single compromised credential cannot publish.
+- **GDPR/CCPA.** Seed topics are non-personal product topics. No PII enters the pipeline. Out of scope as currently designed.
 
 ---
 
-## 3. Agent Definitions (inherited from Assignment 4)
+## 2. System Overview
 
-All eight agents from Assignment 4 are reused unchanged — their files are copied verbatim into `src/agents/`. Full agent specifications, including failure modes and handoff contracts, live in the predecessor repo's `deliverables/assignment-4.md`. Brief summaries:
+The system extends the Assignment 4 pipeline (8 LLM agents that generate, review, and channel-adapt GitHub-flavored content) with a governance layer that makes publication conditional on two distinct human approvals. Every Assignment 4 agent and handoff contract is preserved unchanged. What changes is the orchestrator: the auto-publish path is removed, and a spreadsheet-driven approval pipeline takes its place. The full flow is nine steps, four agent calls, three deterministic automation steps, and two human gates.
+
+The pipeline is restart-safe: the orchestrator does not hold any in-memory waiting state. The spreadsheet is the source of truth for what is awaiting which signature, and the approval handlers are pure functions of the row's current state. If the server crashes mid-flow, the spreadsheet says exactly where the item is.
+
+---
+
+## 3. Full Process Map
+
+The 9 steps with actor, input, output, verification, approval, and logging for each. This table is the single source of truth for what each step does.
+
+| # | Step | Actor | Input | Output | Verification | Approval | Logging |
+|---|---|---|---|---|---|---|---|
+| 1 | Generate content | `ContentGeneratorAgent` (`src/agents/content-generator.ts`) | `ValidatedTopic[]` (brand-approved topics) | `Draft[]` — Markdown + wordCount per topic | Word count ≥ 400 (one auto-retry under threshold); type-aware target lengths | None — agent output is advisory until Step 6 | `console.log` per draft; word count carried into spreadsheet row at Step 4 |
+| 2 | Review content | `CriticReviewerAgent` (`src/agents/critic-reviewer.ts`) | `Draft[]` | `Review[]` with 4-dimension scores + revisionInstructions | Orchestrator re-enforces `passed = min(scores) ≥ 6`; max 2 revision cycles before flagging for human queue | None — agent output is advisory | Per-draft scores stored in spreadsheet row's content_type / brand_score adjacent fields; full scores would persist in `pipeline_outputs.review_scores` JSONB in a Postgres deployment |
+| 3 | Brand check | `BrandCheckerAgent` (`src/agents/brand-checker.ts`) — runs in research tier (pre-generation) for token efficiency | `TopicPrioritizationResult.topics[]` | `ValidatedTopic[]` with `brandScore` 1–10 + `passed` boolean | `brandScore ≥ 6` to proceed; below 6 → topic is dropped before generation | None — agent output is advisory | `brand_score` column on spreadsheet row; written at Step 4 |
+| 4 | Log to spreadsheet | `governance/spreadsheet.ts` — `logContent()` | ChannelAdapter output + brandScore (Step 3) + reviewScores (Step 2) | New row in `data/content-tracker.csv`, status = `reviewer_pending` | Header schema enforced (`HEADERS` const); row uniquely keyed by `run_id + topic`; CSV format validated | None | Mirror entry in `data/content-tracker.audit.csv` with `field=status, old="", new="reviewer_pending", actor="system"` |
+| 5 | Alert reviewer | `governance/alerts.ts` — `sendReviewerAlert()` | Spreadsheet row | Email to `REVIEWER_EMAIL` (default `gonzalovn93@gmail.com`); subject `[Content Review] "<topic>" awaiting approval` | Recipient configured; row currently in `reviewer_pending`; alert payload includes one-click approve/reject links | None | Append to `data/alerts.log` with timestamp + recipient + body |
+| 6 | Reviewer approves | Editorial Reviewer (human) → `POST /api/review/approve` | Run ID, topic, decision (`approved`/`rejected`), `x-reviewer-secret` header | Spreadsheet row updated: `reviewer_decision`, `status` ← `vp_pending` (on approve) or `rejected` | (1) `x-reviewer-secret` matches `REVIEWER_SECRET`; (2) row currently in `reviewer_pending` (else 409); (3) decision is one of two enums | **Editorial Reviewer** | Audit log: per-field row(s) with `actor="reviewer"`; reviewer alert dispatched if approve |
+| 7 | Alert VP | `governance/alerts.ts` — `sendVpAlert()`, called by `reviewerApprove()` on success | Reviewer-approved row | Email to `VP_EMAIL`; subject `[VP Sign-off Needed] "<topic>" approved by editor` | Status currently `vp_pending`; reviewer's identity present in audit trail | None | Append to `data/alerts.log` |
+| 8 | VP approves | VP Developer Relations (human) → `POST /api/review/vp-approve` | Run ID, topic, decision, `x-vp-secret` header | Spreadsheet row updated: `vp_decision`; on approve, `status ← published` after Step 9 succeeds | (1) `x-vp-secret` matches `VP_SECRET` (distinct from reviewer secret); (2) row currently `vp_pending` (else 409); (3) decision enum | **VP Developer Relations** | Audit log row with `actor="vp"`; if approve, calls `publishToGitHub()` |
+| 9 | Publish | `publish/github-publish.ts` — `publishToGitHub()`, called only by `vpApprove()` on success | Run ID + topic → reads `data/staged/<runId>/<slug>.md` | Commit pushed to `published/<slug>.md`; URL written back into spreadsheet `published_url` | Staged file exists at `data/staged/<runId>/<slug>.md`; GITHUB_TOKEN present (else local fallback to `published/`); commit message includes `[run:<runId.slice(0,8)>]` | None — already approved upstream | Audit log: `status="published"`, `published="yes"`, `published_url=<url>`; published-notice email to both reviewer and VP |
+
+The cleanest way to read this table: the **Approval** column is filled in for exactly two rows (Steps 6 and 8). That's the entire point of the design — every other step is either probabilistic agent work or deterministic infrastructure, and the only places where a named human accepts accountability are the two explicit gates.
+
+---
+
+## 4. Agent vs. Automation vs. Human Boundaries
+
+The placement of each step in the matrix below is a *design decision*, not a default. The principle: agents are good at *judgment under ambiguity*, automation is good at *repeatability and audit*, humans are good at *accountability for consequences*. Each step lives in the column where its native strength dominates.
+
+| Step | Type | Why this and not the other two |
+|---|---|---|
+| 1. Generate | Agent | Drafting is open-ended language generation. There is no deterministic algorithm that produces a 1,200-word tutorial from a topic title. Templating it would lose the SEO and voice quality. A human writing 12 channel items per day is not a job a content team would staff. |
+| 2. Review | Agent | Multi-dimensional quality scoring against a rubric is the same problem class as drafting. The orchestrator wraps the agent output with a deterministic *gate* (`passed = min(scores) ≥ 6`), so the *scoring* is judgment but the *transition* is rule-based. |
+| 3. Brand check | Agent | Brand-fit assessment is a sliding judgment against five GitHub principles, not a string match. We *could* use a deterministic blocklist for trademarked terms — and a production system should — but the brand score itself is a 1–10 spectrum that requires reading the topic in context. |
+| 4. Log to spreadsheet | Automated | Pure data movement: take upstream agent outputs, fold them into a row, append. No judgment. We make this deterministic precisely because the spreadsheet is the audit record — it must be reproducible and tamper-evident. An agent here would inject non-determinism into the audit trail, which defeats the purpose. |
+| 5. Alert reviewer | Automated | A fixed state transition triggers a fixed email. Putting an agent in the alert path would let an LLM decide *when* to escalate, which is exactly the control we don't want to delegate — the SLA is "every item alerts, deterministically, every time." |
+| 6. Reviewer approves | Human-gated | This is the editorial accountability point. Brand voice and content quality on a customer-facing channel is the editor's job — they own the consequences when it goes wrong. The agent's review at Step 2 is *advice*; the editor's signature is the *decision*. An agent could imitate editorial judgment, but the company would lose named-person accountability. |
+| 7. Alert VP | Automated | Same logic as Step 5: fixed state transition (`reviewer_pending → vp_pending`) triggers a fixed alert. Determinism here means the VP cannot "miss" an item because an LLM judged it not important enough to escalate. |
+| 8. VP approves | Human-gated | This is the publication-authority point. Whatever ships under the brand reflects on company posture, and a VP — not a reviewer, not an agent — owns that. Distinct credential from the reviewer enforces separation of duties: a single compromised account cannot publish. |
+| 9. Publish | Automated | Mechanical: take the staged Markdown, push it via the GitHub REST API. Determinism is critical because we want exactly-once publication — the same approved row must never publish twice, and an agent could make non-deterministic choices about file paths or commit messages. The interesting governance property is structural: `publishToGitHub()` is the *only* code path that writes to `published/`, and it has exactly one caller. |
+
+---
+
+## 5. Agent Definitions (inherited from Assignment 4)
+
+All eight agents from Assignment 4 are reused unchanged — files copied verbatim into `src/agents/`. Full agent specifications, including failure modes and handoff contracts, live in the predecessor repo's `deliverables/assignment-4.md`.
 
 | # | Agent | File | Role |
 |---|---|---|---|
 | 1 | KeywordResearcher | `keyword-researcher.ts` | 10 seed topics → 30 ranked keywords with intent classification |
 | 2 | TopicPrioritizer | `topic-prioritizer.ts` | Top-3 topic selection with content-type assignment and cannibalization risk |
-| 3 | BrandChecker | `brand-checker.ts` | 1-10 brand score against five GitHub principles; veto power on `score < 6` |
+| 3 | BrandChecker | `brand-checker.ts` | 1–10 brand score against five GitHub principles; veto power on `score < 6` |
 | 4 | ContentGenerator | `content-generator.ts` | Full draft per topic with type-aware word-count targets and a one-shot retry under the 400-word floor |
 | 5 | CriticReviewer | `critic-reviewer.ts` | 4-dimension score; revision instructions on failure; veto power on `min(scores) < 6` |
 | 6 | Editor | `editor.ts` | Copy-edit pass: voice, heading case, filler-word removal, paragraph length |
 | 7 | ChannelAdapter | `channel-adapter.ts` | Four parallel channel variants (blog, Twitter, LinkedIn, newsletter) with angle-locked prompting |
 | 8 | FeedbackAgent | `feedback-agent.ts` | Processes human reviewer decisions into structured learnings injected into the next run's TopicPrioritizer + ContentGenerator prompts |
 
-**What changed for Assignment 5:** nothing in the agent files themselves. The change is at the orchestration layer:
-
-- The Assignment 4 orchestrator, after `ChannelAdapter`, called `pushToGitHub` directly and considered the run complete. The Assignment 5 orchestrator (`src/orchestrator/daily-pipeline.ts`) writes the same content to a *staging* folder, logs to the spreadsheet, fires a reviewer alert, and stops.
-- The Assignment 4 system did have a human review UI that fed `FeedbackAgent`, but that review happened *after* publication and only influenced future runs. The Assignment 5 review is a *publication gate* — content cannot reach the public surface until it carries reviewer + VP signatures.
-
-**Why Step 3 (brand check) runs before Step 1 (generation) in the implementation:** The assignment lists brand-checking as Step 3, after content is generated and reviewed. The inherited pipeline runs it earlier, in the research tier, to avoid burning tokens on a 1,200-word draft for a topic that fails the brand rubric. The brand score that lands in the spreadsheet at Step 4 is the same artifact the spec asks for — the only difference is *when* it was computed. We considered re-running brand-check against the final generated copy as a "Step 3.5" but rejected it: same-model leniency bias means the post-generation brand score would correlate with the agent's own writing rather than independently evaluating it. The pre-generation topic-level score is the more independent signal.
+**What changed for Assignment 5:** nothing in the agent files themselves. The change is at the orchestration layer — the post-ChannelAdapter auto-publish call is replaced by spreadsheet logging, alerting, and a hard pause until two distinct human signatures arrive.
 
 ---
 
-## 4. New Governance Layer
+## 6. New Governance Layer
 
-Four modules are net-new for Assignment 5. Each one corresponds to a specific step in the spec, and each is deliberately small — the goal of the assignment is to be explicit about agent-vs-automated-vs-human boundaries, not to ship enterprise infrastructure.
+Four new modules implement the governance layer.
 
-### 4.1 Spreadsheet logging — `src/governance/spreadsheet.ts`
-
-**Trigger:** orchestrator calls `logContent()` once per `ChannelAdapter` output, after staging the file to disk.
-
-**What gets logged:** `run_id`, `topic`, `content_type`, `brand_score`, `status` (initially `reviewer_pending`), and timestamps. The reviewer and VP decisions are added later via `updateRow()` calls.
-
-**Why deterministic, not agent-based:** The spreadsheet is the audit record. The whole point of having an audit record is that the same upstream events always produce the same row. An LLM in this slot would introduce *interesting* but non-reproducible logging — the kind of thing that makes legal counsel nervous. We also keep the writer append-only at the audit-log level (`content-tracker.audit.csv`) so any change to a row is reconstructible field-by-field.
-
-**Implementation note:** the demo uses a CSV file because (a) it runs offline for the grader, (b) a CSV opens in Google Sheets natively, and (c) replacing `logContent()` with a Google Sheets API call is a one-function swap. The `pushToGoogleSheets()` stub in the same file shows where the swap-in goes.
-
-### 4.2 Reviewer alert — `src/governance/alerts.ts`
-
-**Trigger:** orchestrator calls `sendReviewerAlert()` immediately after the spreadsheet write.
-
-**Content:** an email titled `[Content Review] "<topic>" awaiting approval` with the brand score, content type, run ID, and a link that POSTs the approve/reject decision to the API. The email body is the minimum needed for the reviewer to make the decision without having to dig into other systems.
-
-**Mock implementation:** appends to `data/alerts.log` and `console.log`s. The same function dispatches via `nodemailer` when `SMTP_HOST` is set. The grader can verify the alert fired by reading `data/alerts.log` after running the pipeline.
-
-**Why this is automated, not agent-based:** the alert content is templated from the spreadsheet row. There is no judgment to apply — every item that enters `reviewer_pending` must alert, full stop. An LLM here is at best redundant and at worst a missed escalation.
-
-### 4.3 VP approval flow — Steps 7 + 8
-
-**Trigger:** the reviewer's approval API call hits `reviewerApprove()`, which on success updates the row to `vp_pending` and synchronously calls `sendVpAlert()`. The VP gets the same content snapshot plus a separate API endpoint and a separate auth secret.
-
-**Endpoint:** `POST /api/review/vp-approve` (Next.js wrapper at `app/api/review/vp-approve/route.ts`). The handler validates the VP secret, updates `vp_decision`, sets `status = published` on approval, and triggers the publish step.
-
-**What the VP sees:** the same email format as the reviewer alert, with the subject prefix `[VP Sign-off Needed]`. In a UI version of this system the VP would see the editorial reviewer's name in the audit trail; the demo only shows the reviewer decision in the spreadsheet but the architecture supports the full chain.
-
-**Why two distinct gates:** brand-voice quality (the reviewer's call) and publication authority (the VP's call) are different decisions with different blast radii. A reviewer can approve a piece that's polished but the VP might still pull it because of a market timing concern the reviewer wasn't tracking. Collapsing the two gates into one would lose that signal.
-
-### 4.4 Final publish step — `src/publish/github-publish.ts`
-
-**Trigger:** invoked from `vpApprove()` only, after the VP secret is validated and the row's `vp_decision` is set to approved.
-
-**What gets published:** the staged Markdown file at `data/staged/<runId>/<slug>.md` (written by the orchestrator at the end of the automated run) is pushed to `published/<slug>.md` via the GitHub REST API. The commit message includes `[run:<first-8-chars>]` so every published file traces back to its origin run.
-
-**Where:** the `published/` folder of this very repo (`gonzalovn93/content-marketing-agent`). For a real product we'd target a separate marketing-content repo, but for the assignment a single repo is fine and simpler to grade.
-
-**Critical design property:** `publishToGitHub()` is the *only* function in the system that writes to `published/`. The agents have no `gh` access. The orchestrator does not push. This makes publish-path enforcement structural rather than convention-based — you can audit the codebase by grepping for the function name and finding exactly one caller (the VP-approval handler).
+- **`src/governance/spreadsheet.ts`** — append-only CSV tracker (`logContent`, `updateRow`, `getRow`). Every change is mirrored to a separate audit log so decisions are reconstructible field-by-field.
+- **`src/governance/alerts.ts`** — `sendReviewerAlert` and `sendVpAlert` dispatchers. File-log stub by default, swap-in for `nodemailer` when SMTP env vars are set.
+- **`src/governance/approval-api.ts`** — `reviewerApprove` and `vpApprove` handlers. Validate the relevant secret token, check current row status, update the row, and trigger the next stage (VP alert or publish). The two functions take *different* secrets, enforcing separation of duties at the credential layer.
+- **`src/publish/github-publish.ts`** — `publishToGitHub`. The *only* code path in the system that writes to `published/`. Exactly one caller (`vpApprove` on success). Auditable by grep.
 
 ---
 
-## 5. Full Pipeline Flow Diagram
+## 7. Guardrails, Alerts, and SLA Escalation
+
+Every alert in this system is a triple: **recipient, trigger, response window**. If the response window expires, an escalation rule fires. The current implementation treats demo-mode escalation as an additional log entry; production would route to a backup approver and then a manager.
+
+| Alert | Recipient | Trigger | Response window (SLA) | Escalation if no response |
+|---|---|---|---|---|
+| Reviewer alert | Editorial Reviewer (`REVIEWER_EMAIL`) | Spreadsheet row enters `status=reviewer_pending` (Step 4 → 5) | **48 hours** | At T+48h: re-send with `[ESCALATION]` subject prefix to the same address. At T+72h: escalate to backup editor (manager). At T+7 days: row is auto-marked `rejected` with note `stale_no_review`. |
+| VP alert | VP Developer Relations (`VP_EMAIL`) | Reviewer approves (Step 6 → 7) | **24 hours** | At T+24h: re-send with `[ESCALATION]` prefix. At T+48h: escalate to VP's chief of staff or backup VP. At T+7 days: row auto-marked `rejected` with note `stale_no_vp`. |
+| Published notice | Both reviewer and VP | VP approves (Step 8) and Step 9 publishes successfully | informational only | n/a |
+| Audit-integrity alarm | Internal Audit (out-of-flow) | Hash of `content-tracker.audit.csv` does not match expected chain (production extension) | immediate | Internal Audit pages on-call; system flags any in-flight run as `audit_compromised` and refuses to publish |
+
+**What "no response" means in code today:**
+
+The demo writes alerts to `data/alerts.log` and console — no real timer fires. The escalation policy above is the documented contract; implementing the timer is a one-function addition (a cron-style sweep that reads `content-tracker.csv`, computes age in current state, and fires the next alert tier when thresholds cross). The cron sweep is intentionally *outside* the agent layer because it must be deterministic — escalation cannot depend on an LLM judgment about whether an item is "important enough" to chase.
+
+**Why the SLAs are different (48h reviewer, 24h VP).** Reviewers see ~12 channel items per day; their bottleneck is reading. The VP sees only items that already cleared the reviewer — typically a smaller queue, but each item arrives with implicit urgency because the editor has already cleared it. The shorter VP SLA reflects that the editor's approval is the costly step; the VP gate should not become the new latency bottleneck.
+
+---
+
+## 8. Risk Mitigation
+
+Six classes of risk worth designing for. Each row identifies *how the system detects the failure*, *what mitigation is in place*, *who gets escalated to*, and *the human override path*.
+
+| Risk | Detection | Mitigation | Escalation | Human override |
+|---|---|---|---|---|
+| **Approval bypass attempt** — code path tries to publish without a VP-approved row | `publishToGitHub()` is invoked with a row whose `vp_decision != "approved"` or `status != "vp_pending"` | `vpApprove()` checks status before calling `publishToGitHub()`; the publish function itself reads the staged file and assumes upstream gate, but is only imported by `approval-api.ts` (grep-auditable) | Internal Audit alarm; the offending PR is rejected at code review | Admin-only — would require an explicit code change reviewed by a second engineer |
+| **Same-model agent leniency** — CriticReviewer rubber-stamps drafts because both it and ContentGenerator run on `claude-sonnet-4-5` | Reviewer rejection rate climbs above baseline; per-dimension score variance compresses (all drafts scoring 7–8 across the board) | (a) Adversarial CriticReviewer prompt; (b) orchestrator re-enforces `passed = min(scores) ≥ 6` regardless of agent's `passed` field; (c) the human reviewer is the structural backstop | Managing editor notified; option to route CriticReviewer to a different model (`claude-haiku` or `claude-opus`) | Editorial reviewer's rejection always overrides the agent's `passed=true` |
+| **Spreadsheet corruption** — concurrent writes to the CSV produce malformed rows | Read-time integrity check: each row must have exactly `HEADERS.length` fields; `run_id + topic` uniqueness enforced | Demo accepts last-writer-wins; production swaps to Google Sheets API with optimistic locking, or a transactional store with the same row shape | Internal Audit; the affected rows are quarantined and the run is reprocessed | Manual restore from `content-tracker.audit.csv` (which is append-only, so the canonical state is reconstructible) |
+| **Stale approval** — reviewer or VP misses their SLA window | Cron sweep over `content-tracker.csv`: any row > 48h (reviewer) or 24h (VP) in `*_pending` triggers the escalation alert; > 7 days → auto-reject | See §7 escalation table | Backup approver, then their manager | Reviewer or VP can override `stale_no_review` / `stale_no_vp` flags within 24h of auto-rejection, in which case the row reverts to its previous state |
+| **Compromised reviewer or VP credential** — same actor approves an unusual volume in a short window | Rate-limit: > 10 approvals from one secret in < 1 hour, or > 50 in 24 hours | Auto-pause approvals from that secret; require human re-auth | Internal Audit + Security; secret rotation | Token rotation with documented reason |
+| **Auto-publish bug introduced by future commit** — someone adds a second caller of `publishToGitHub` outside `vpApprove` | CI lint rule: `publishToGitHub` may only be imported by `src/governance/approval-api.ts` and tests; any other importer fails the build | PR rejected automatically | Code review owner | Lint rule can be disabled only with `// codex-bypass: explicit-publish` and a documented justification, plus a security-review-required label |
+
+The themes across these rows: every risk has both a *detection signal* (the system can tell something is wrong) and a *human in the override path* (the system never silently corrects itself). Where the system *can* self-recover (auto-rejecting a stale row), it leaves a reversible breadcrumb so the human override window is non-trivial.
+
+---
+
+## 9. Control Flow Architecture
+
+The system is an event-sourced state machine. The "events" are spreadsheet row mutations; the "state" is the row's `status` column. The orchestrator does not hold any in-memory waiting state — it stages content and stops. The approval handlers are pure functions of (current row, decision, secret). This design is what makes the system restart-safe and what makes premature publication impossible.
+
+**Three structural guards combine to block the bad outcome:**
+
+1. **Spreadsheet status state machine.** The only legal transitions are:
+   - `reviewer_pending → vp_pending` (on reviewer approve)
+   - `reviewer_pending → rejected` (on reviewer reject)
+   - `vp_pending → published` (on VP approve, after publish succeeds)
+   - `vp_pending → rejected` (on VP reject)
+   - `* → rejected` (on stale-sweep timeout)
+   
+   No transition to `published` exists from any state other than `vp_pending`. This is enforced inside `vpApprove()` by an explicit check before calling `publishToGitHub()`.
+
+2. **Approval-API gate enforcement.** `vpApprove()` reads the current row and rejects with HTTP 409 if `status !== "vp_pending"`. The reviewer handler does the same against `reviewer_pending`. This means even if a malicious or buggy caller sends a VP approval for a row that has not yet cleared editorial, the request is structurally rejected before it can reach the publish path.
+
+3. **Single-caller publish function.** `publishToGitHub()` is imported in exactly one place: `src/governance/approval-api.ts`. Agents have no transitive dependency on it. The orchestrator does not call it. This is a code-review-grep invariant — anyone reading the codebase can confirm publication cannot happen anywhere else by running:
+
+   ```bash
+   grep -rn "from.*publish/github-publish" src/ app/
+   # → src/governance/approval-api.ts only
+   ```
+
+**What this prevents.** The Assignment 4 pipeline pushed to GitHub directly inside the orchestrator after `ChannelAdapter`. Any defect — agent regression, prompt injection, a wrong topic in the seed list — would land on the public surface within a single run. The Assignment 5 design makes that *structurally impossible*: there is no code path from `runGovernancePipeline()` to GitHub. The orchestrator can only stage; agents can only score. Two distinct human signatures, each gated by a separate secret, are the *necessary* and *sufficient* condition for a commit to land in `published/`.
+
+```
+runGovernancePipeline                 reviewerApprove           vpApprove
+  ├─ runs all 8 agents                  ├─ checks                ├─ checks
+  ├─ stages to data/staged/             │   reviewer_pending     │   vp_pending
+  ├─ logContent() → row[reviewer_pending]   │                    │
+  ├─ sendReviewerAlert()                ├─ updateRow → vp_pending├─ updateRow → published
+  └─ returns                            └─ sendVpAlert()         └─ publishToGitHub() ←── ONLY caller
+                                                                       └─ commit to published/
+```
+
+The pipeline is restart-safe because every transition is recorded. If the server crashes after Step 4 but before Step 5, the row is `reviewer_pending` and a re-send job can fire the alert. If it crashes mid-publish, the row stays `vp_pending` and re-running `vpApprove()` is idempotent against a row that is already `published`.
+
+---
+
+## 10. What Must Never Be Left to an Agent
+
+A list of decisions that, by construction, the system never delegates to an LLM. Each is enforced structurally — not as a convention or a prompt instruction.
+
+- **Final publication action.** Only `publishToGitHub()` writes to `published/`, and it has one caller (`vpApprove` on success). Agents have no `gh` token, no API access to that path. Even with prompt injection, an agent cannot publish.
+- **VP signoff.** The signature comes from a credential the agent does not possess. The decision is recorded with `actor="vp"` from the authenticated request, not from any field a model can produce.
+- **Reviewer signoff.** Same construction — separate credential, separate handler, separate audit-log actor name.
+- **Audit-log mutations.** `data/content-tracker.audit.csv` is append-only. There is no `updateAuditRow()` function in `governance/spreadsheet.ts` and no caller could synthesize one without modifying the source. An LLM can only emit text; it cannot rewrite history.
+- **Role assignment.** The `actor` field in the audit log is set from the authenticated token used on the request, not from any payload field the LLM could populate. A request with no valid secret cannot record an actor.
+- **Spreadsheet status transitions.** The legal transitions in §9 are enforced in code, not in prompt. An LLM cannot move a row from `reviewer_pending` directly to `published` because (a) it has no API access, and (b) the function that would let it do so does not exist.
+- **Irreversible commits to `published/`.** Once a commit lands on `main`, GitHub Actions, RSS readers, search engines, and CDN caches may have already indexed it. The two-human gate is the *last* reversible step; once both signatures are recorded and the commit pushes, undoing requires a new commit — and possibly a published correction. Agents are kept entirely out of this path because the irreversibility budget for an LLM mistake is too low.
+- **Override of the override.** When the stale-sweep auto-rejects a row, only a reviewer or VP credential can revert it within the 24-hour window. An agent cannot. There is no "agent emergency mode."
+
+The unifying theme: every decision with **legal, financial, brand, or reputational accountability** belongs to a named human, and every code path that could *circumvent* that accountability is gated by a credential the agent does not have. This is what the Assignment 4 → Assignment 5 transition is fundamentally about: not adding more agents, but *removing the agent from places it had no business being*.
+
+---
+
+## 11. Full Pipeline Flow Diagram
 
 A standalone version with color coding is in [`docs/flow-diagram.md`](../docs/flow-diagram.md). Repeated here for inline reference:
 
@@ -161,19 +253,19 @@ flowchart TD
 
 ---
 
-## 6. What This System Does Well, and Where It Would Fail
+## 12. What This System Does Well, and Where It Would Fail
 
 ### What it gets right
 
 1. **Structural enforcement of the publish path.** The single `publishToGitHub()` function is the only writer to `published/`. This is enforceable by code review and auditable by grep. Compare to the Assignment 4 design, where any code path could in principle call `pushToGitHub()` — the Assignment 5 design eliminates that class of mistake.
-2. **Restart-safe approval state.** The spreadsheet is the source of truth for which items are awaiting which signature. The orchestrator process holds no waiting state. If the server crashes after staging but before alerting, the row is still `reviewer_pending` and the next process can re-emit the alert. If a server crashes mid-publish, the spreadsheet row stays `vp_pending` until publish succeeds, so re-runs are safe.
+2. **Restart-safe approval state.** The spreadsheet is the source of truth for which items are awaiting which signature. The orchestrator process holds no waiting state. If the server crashes after staging but before alerting, the row is still `reviewer_pending` and the next process can re-emit the alert.
 3. **Separation of duties between reviewer and VP.** Distinct API endpoints, distinct secrets, distinct audit-log actor names. The four-eyes principle is enforced at the credential layer, not just by convention.
 
 ### Where it would fail in production
 
 1. **The "reviewer" and "VP" are both `gonzalovn93@gmail.com` in the demo.** Real separation of duties requires the two roles to be different humans, with different credentials, ideally on different identity providers. Production would wire these to SSO with role-based authorization, and the spreadsheet `actor` column would carry the IdP-verified identity rather than a self-claimed string. As-shipped, anyone with the demo VP secret can self-approve.
-2. **The agent layer can quietly produce systematically biased content.** If `claude-sonnet-4-5` has a tonal lean — for or against any topic class — the human reviewer and VP would be the only check. They will not catch every drift, especially if 3 items per day land in their inbox and review fatigue sets in. The Assignment 4 `FeedbackAgent` mitigates this *over time* by feeding learnings back into the prompt, but it does not catch a single bad item before it reaches the VP. A production deployment would want a second-model adversarial check (e.g., `claude-haiku` reviewing `sonnet`'s output) as a deterministic backstop, plus rate-limiting on the reviewer to keep their attention non-trivial.
-3. **The spreadsheet has no concurrency control.** Two processes writing simultaneously (e.g., a manual approval and a cron-triggered re-stage of the same item) can corrupt rows because the CSV writer reads-then-writes the entire file. A real implementation would either (a) move to a transactional store with the same row-and-column shape (Postgres or Google Sheets API with optimistic locking), or (b) put a single-writer queue in front of the CSV. We accepted this as a demo limitation; the moment the system handles >1 concurrent approval per second, the CSV becomes a real bug.
+2. **The agent layer can quietly produce systematically biased content.** If `claude-sonnet-4-5` has a tonal lean — for or against any topic class — the human reviewer and VP would be the only check. Review fatigue at 12 items per day will catch some but not all. Production would add a second-model adversarial check (e.g., `claude-haiku` reviewing `sonnet`'s output) as a deterministic backstop and rate-limit reviewer throughput to keep their attention non-trivial.
+3. **The spreadsheet has no concurrency control.** Two processes writing simultaneously — for example, a manual approval and a cron-triggered re-stage of the same item — can corrupt rows because the CSV writer reads-then-writes the entire file. A real implementation would either move to a transactional store with the same row-and-column shape (Postgres or Google Sheets API with optimistic locking), or put a single-writer queue in front of the CSV. Demo limitation; the moment the system handles >1 concurrent approval per second, the CSV becomes a real bug.
 
 ---
 

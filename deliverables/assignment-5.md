@@ -1,9 +1,6 @@
 # Assignment 5 — Multi-Agent Content Marketing System with Human Approval Governance
 
 **Course:** MBA 290 — Agentic AI Systems
-**Author:** Gonzalo Vasquez (gonzalovn93)
-**Predecessor work:** Assignment 4 by Matías Garib — `MatiasGarib/Multi-Agent-Content-Marketing-System`
-**This repo:** `gonzalovn93/content-marketing-agent`
 
 ---
 

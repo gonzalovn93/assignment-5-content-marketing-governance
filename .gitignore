@@ -1,0 +1,14 @@
+node_modules/
+.next/
+.env
+.env.local
+*.log
+
+# Runtime data — generated, not source.
+data/content-tracker.csv
+data/content-tracker.audit.csv
+data/alerts.log
+data/staged/
+
+# Keep the data dir in git
+!data/.gitkeep
